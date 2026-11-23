@@ -1,0 +1,280 @@
+import {
+  AudioPlayerStatus,
+  createAudioPlayer,
+  createAudioResource,
+  EndBehaviorType,
+  NoSubscriberBehavior,
+  StreamType,
+  VoiceConnectionStatus,
+  type AudioPlayer,
+  type VoiceConnection,
+} from '@discordjs/voice';
+import { Events, MessageFlags, type Client, type Message, type SendableChannels } from 'discord.js';
+import OpusScript from 'opusscript';
+import prism from 'prism-media';
+import {
+  parseSection,
+  type FrameSource,
+  type ModuleContext,
+  type NimbiModule,
+  type Permission,
+  type TextPlace,
+  type TextService,
+  type VoiceService,
+} from '@arklight/nimbi-kernel';
+import { discordConfigSchema, requireIds, type DiscordConfig } from './config.ts';
+import { joinAndKeep, login, type Joined } from './connect.ts';
+import { OpusOutStream } from './opusStream.ts';
+import { DISCORD_CHANNELS, DISCORD_RATE, discordPcmToMono16k } from './pcm.ts';
+import { MAX_MESSAGE, slashDefinitions, slashLine, slashReply, stripMention } from './text.ts';
+
+const FRAME_SAMPLES = 960; // 20 ms at 48 kHz
+/** How many recent messages are kept so the character can react to them. */
+const KEEP_MESSAGES = 50;
+
+/**
+ * Discord as the `voice` and `text` services. Only the owner is heard and read.
+ * The bot token is read from DISCORD_TOKEN (the distribution loads .env).
+ */
+export class DiscordModule implements NimbiModule {
+  readonly id = 'discord';
+  readonly configSection = 'discord';
+  readonly provides = ['voice', 'text'];
+  readonly needs = [];
+
+  private client: Client<true> | null = null;
+  private player: AudioPlayer | null = null;
+  private joined: Joined | null = null;
+  private channel: string | null = null;
+  private source: FrameSource | null = null;
+  private readonly messages = new Map<string, Message>();
+
+  async start(ctx: ModuleContext): Promise<void> {
+    const cfg = parseSection(discordConfigSchema, ctx.config, 'discord');
+    const token = process.env.DISCORD_TOKEN;
+    requireIds(cfg, token);
+    const log = ctx.log;
+    const client = await login(token, { dm: cfg.dm, channels: cfg.channels }, log);
+    this.client = client;
+
+    // One stream plays all the time; silence when the source has nothing
+    const encoder = new OpusScript(DISCORD_RATE, DISCORD_CHANNELS, OpusScript.Application.AUDIO);
+    const out = new OpusOutStream({ nextFrame: () => this.source?.nextFrame() ?? null }, { encode: (pcm) => encoder.encode(pcm, FRAME_SAMPLES) });
+    const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+    player.on('error', (e) => log.warn(`playback error: ${e.message}`));
+    player.on('stateChange', (a, b) => {
+      if (a.status !== b.status && b.status !== AudioPlayerStatus.Buffering) log.debug(`playback: ${a.status} -> ${b.status}`);
+    });
+    player.play(createAudioResource(out, { inputType: StreamType.Opus }));
+    this.player = player;
+
+    ctx.services.provide('voice', this.voiceService(cfg, ctx));
+    ctx.services.provide('text', this.textService(cfg));
+    this.watchVoiceStates(cfg, ctx);
+    this.watchMessages(cfg, ctx);
+    if (cfg.slash) {
+      ctx.bus.on('kernel.started', () => this.installSlash(cfg, ctx).catch((e: unknown) => log.warn('could not register slash commands', e)));
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.joined?.stop();
+    this.joined = null;
+    this.channel = null;
+    this.player?.stop(true);
+    this.player = null;
+    this.messages.clear();
+    await this.client?.destroy();
+    this.client = null;
+  }
+
+  private voiceService(cfg: DiscordConfig, ctx: ModuleContext): VoiceService {
+    const self = this;
+    const client = this.client!;
+    return {
+      get channelId() {
+        return self.channel;
+      },
+      ownerChannel: () => client.guilds.cache.get(cfg.guildId)?.voiceStates.cache.get(cfg.ownerUserId)?.channelId ?? null,
+      join: async (channelId) => {
+        if (!cfg.voice) {
+          ctx.log.info('not joining the call (discord.voice is off)');
+          return false;
+        }
+        if (this.joined && this.channel === channelId) return true;
+        if (this.joined) this.leaveCall(ctx, 'asked');
+        try {
+          this.channel = channelId;
+          this.joined = await joinAndKeep(
+            client,
+            cfg.guildId,
+            channelId,
+            (conn, rejoin) => {
+              conn.subscribe(this.player!);
+              this.receive(conn, cfg.ownerUserId, ctx);
+              ctx.bus.emit('voice.joined', { channelId, rejoin });
+            },
+            ctx.log,
+          );
+          return true;
+        } catch (e) {
+          this.channel = null;
+          ctx.log.warn(`cannot join the call: ${e instanceof Error ? e.message : String(e)}`);
+          return false;
+        }
+      },
+      leave: () => this.leaveCall(ctx, 'asked'),
+      setOutput: (source) => {
+        this.source = source;
+      },
+    };
+  }
+
+  private leaveCall(ctx: ModuleContext, reason: 'asked' | 'removed'): void {
+    const j = this.joined;
+    const ch = this.channel;
+    if (!j || !ch) return;
+    this.joined = null;
+    this.channel = null;
+    j.stop();
+    ctx.log.info(`left the call (${reason})`);
+    ctx.bus.emit('voice.left', { channelId: ch, reason });
+  }
+
+  /**
+   * Receives the owner's voice. Nothing arrives while they are silent.
+   * When one packet cannot be decoded, the library closes the whole stream (stream.destroy), and no
+   * voice would arrive again (seen when speaking from a phone), so a closed stream is opened again.
+   */
+  private receive(conn: VoiceConnection, userId: string, ctx: ModuleContext): void {
+    let errors = 0;
+    let loggedAt = 0;
+    const { bus, log } = ctx;
+    const subscribe = () => {
+      const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.Manual } });
+      const decoder = new prism.opus.Decoder({ rate: DISCORD_RATE, channels: DISCORD_CHANNELS, frameSize: FRAME_SAMPLES });
+      decoder.on('data', (pcm: Buffer) => bus.emit('voice.audio', { samples: discordPcmToMono16k(pcm), at: performance.now() }));
+      decoder.on('error', () => {}); // drop broken packets
+      opus.on('error', (e) => {
+        errors++;
+        // at most one line every 5 s when it keeps failing
+        if (performance.now() - loggedAt < 5000) return;
+        loggedAt = performance.now();
+        log.warn(`receive error: ${e.message} (receiving again; ${errors} so far)`);
+      });
+      opus.once('close', () => {
+        decoder.end();
+        if (conn.state.status !== VoiceConnectionStatus.Destroyed) setImmediate(subscribe);
+      });
+      opus.pipe(decoder);
+    };
+    subscribe();
+  }
+
+  private watchVoiceStates(cfg: DiscordConfig, ctx: ModuleContext): void {
+    const client = this.client!;
+    client.on(Events.VoiceStateUpdate, (before, after) => {
+      if (after.guild.id !== cfg.guildId) return;
+      if (after.id === client.user.id) {
+        // This bot was moved to another call or removed from it
+        if (!this.joined || before.channelId !== this.channel) return;
+        if (after.channelId) {
+          if (after.channelId !== this.channel) {
+            const from = this.channel!;
+            this.channel = after.channelId;
+            ctx.bus.emit('voice.moved', { from, to: after.channelId });
+          }
+          return;
+        }
+        // A dropped connection can look like this for a moment, so check again a little later
+        const was = this.joined;
+        setTimeout(() => {
+          if (this.joined === was && !client.guilds.cache.get(cfg.guildId)?.members.me?.voice.channelId) this.leaveCall(ctx, 'removed');
+        }, 3000).unref();
+        return;
+      }
+      if (after.id !== cfg.ownerUserId || before.channelId === after.channelId) return;
+      ctx.bus.emit('voice.owner', { from: before.channelId, to: after.channelId });
+    });
+  }
+
+  private watchMessages(cfg: DiscordConfig, ctx: ModuleContext): void {
+    if (!cfg.dm && !cfg.channels) return;
+    const client = this.client!;
+    client.on(Events.MessageCreate, (msg) => {
+      if (msg.author.bot || msg.author.id !== cfg.ownerUserId) return;
+      let place: TextPlace;
+      let text: string;
+      let mentioned = false;
+      if (!msg.inGuild()) {
+        if (!cfg.dm) return;
+        place = { kind: 'dm' };
+        text = msg.content.trim();
+      } else {
+        if (!cfg.channels || msg.guildId !== cfg.guildId || !('name' in msg.channel)) return;
+        mentioned = msg.mentions.users.has(client.user.id);
+        place = { kind: 'channel', channelId: msg.channelId, name: msg.channel.name };
+        text = stripMention(msg.content, client.user.id);
+      }
+      if (!text && !mentioned) return; // without the Message Content intent, other messages arrive empty
+      this.messages.set(msg.id, msg);
+      if (this.messages.size > KEEP_MESSAGES) this.messages.delete(this.messages.keys().next().value!);
+      ctx.bus.emit('text.message', { id: msg.id, place, text, mentioned });
+    });
+    client.on(Events.TypingStart, (t) => {
+      if (t.user.id !== cfg.ownerUserId) return;
+      const ch = t.channel;
+      const place: TextPlace = ch.isDMBased() ? { kind: 'dm' } : { kind: 'channel', channelId: ch.id, name: 'name' in ch ? ch.name : '' };
+      ctx.bus.emit('text.typing', { place });
+    });
+  }
+
+  private textService(cfg: DiscordConfig): TextService {
+    const client = this.client!;
+    const where = async (place: TextPlace): Promise<SendableChannels> => {
+      if (place.kind === 'dm') return client.users.createDM(cfg.ownerUserId);
+      const ch = await client.channels.fetch(place.channelId);
+      if (!ch?.isSendable()) throw new Error(`cannot send to channel ${place.channelId}`);
+      return ch;
+    };
+    return {
+      maxLength: MAX_MESSAGE,
+      send: async (place, text) => {
+        await (await where(place)).send(text.slice(0, MAX_MESSAGE));
+      },
+      typing: async (place) => {
+        await (await where(place)).sendTyping();
+      },
+      react: async (messageId, _place, emoji) => {
+        const msg = this.messages.get(messageId);
+        if (!msg) throw new Error(`message ${messageId} is no longer known`);
+        await msg.react(emoji);
+      },
+    };
+  }
+
+  /** Registers every command as a slash command in the server. Only the owner may use them; replies only they see. */
+  private async installSlash(cfg: DiscordConfig, ctx: ModuleContext): Promise<void> {
+    const client = this.client;
+    if (!client) return;
+    const guild = await client.guilds.fetch(cfg.guildId);
+    await guild.commands.set(slashDefinitions(ctx.commands.list()));
+    const session = { permissions: new Set(cfg.ownerPermissions as Permission[]) };
+    client.on(Events.InteractionCreate, async (interaction) => {
+      if (!interaction.isChatInputCommand() || interaction.guildId !== cfg.guildId) return;
+      if (interaction.user.id !== cfg.ownerUserId) {
+        await interaction.reply({ content: 'Only the owner can use this.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      // Some commands take seconds (speech synthesis); Discord wants an answer within 3 s
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const lines: string[] = [];
+      const code = await ctx.commands.exec(slashLine(interaction.commandName, interaction.options.getString('args')), session, {
+        out: (l) => lines.push(l),
+        err: (l) => lines.push(l),
+      });
+      await interaction.editReply(slashReply(lines, code));
+    });
+    ctx.log.info('slash commands registered');
+  }
+}

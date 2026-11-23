@@ -1,10 +1,6 @@
 import { Readable } from 'node:stream';
+import type { FrameSource } from '@arklight/nimbi-kernel';
 import { DISCORD_FRAME_BYTES } from './pcm.ts';
-
-/** Where the frames come from (the playback mixer). null means nothing to play: silence is sent. */
-export interface FrameSource {
-  nextFrame(): Buffer | null;
-}
 
 export interface FrameEncoder {
   encode(pcmFrame: Buffer): Buffer;
