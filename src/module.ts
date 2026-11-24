@@ -18,6 +18,7 @@ import {
   type ModuleContext,
   type NimbiModule,
   type Permission,
+  type TextAuthor,
   type TextPlace,
   type TextService,
   type VoiceService,
@@ -201,14 +202,25 @@ export class DiscordModule implements NimbiModule {
   private watchMessages(cfg: DiscordConfig, ctx: ModuleContext): void {
     if (!cfg.dm && !cfg.channels) return;
     const client = this.client!;
-    client.on(Events.MessageCreate, (msg) => {
-      if (msg.author.bot || msg.author.id !== cfg.ownerUserId) return;
+    const guild = () => client.guilds.cache.get(cfg.guildId);
+    /** The person, if they may talk with her: the owner, or (others on) someone in the server. */
+    const author = async (u: { id: string; bot: boolean; username: string; globalName?: string | null }): Promise<TextAuthor | null> => {
+      if (u.bot) return null;
+      const owner = u.id === cfg.ownerUserId;
+      if (!owner && !cfg.others) return null;
+      const member = await guild()?.members.fetch(u.id).catch(() => null);
+      if (!owner && !member) return null; // not in the server
+      return { id: u.id, name: member?.displayName ?? u.globalName ?? u.username, owner };
+    };
+    client.on(Events.MessageCreate, async (msg) => {
+      const from = await author(msg.author);
+      if (!from) return;
       let place: TextPlace;
       let text: string;
       let mentioned = false;
       if (!msg.inGuild()) {
         if (!cfg.dm) return;
-        place = { kind: 'dm' };
+        place = from.owner ? { kind: 'dm' } : { kind: 'dm', userId: from.id };
         text = msg.content.trim();
       } else {
         if (!cfg.channels || msg.guildId !== cfg.guildId || !('name' in msg.channel)) return;
@@ -219,20 +231,21 @@ export class DiscordModule implements NimbiModule {
       if (!text && !mentioned) return; // without the Message Content intent, other messages arrive empty
       this.messages.set(msg.id, msg);
       if (this.messages.size > KEEP_MESSAGES) this.messages.delete(this.messages.keys().next().value!);
-      ctx.bus.emit('text.message', { id: msg.id, place, text, mentioned });
+      ctx.bus.emit('text.message', { id: msg.id, place, text, mentioned, from });
     });
-    client.on(Events.TypingStart, (t) => {
-      if (t.user.id !== cfg.ownerUserId) return;
+    client.on(Events.TypingStart, async (t) => {
+      const from = await author({ id: t.user.id, bot: !!t.user.bot, username: t.user.username ?? '', globalName: t.user.globalName });
+      if (!from) return;
       const ch = t.channel;
-      const place: TextPlace = ch.isDMBased() ? { kind: 'dm' } : { kind: 'channel', channelId: ch.id, name: 'name' in ch ? ch.name : '' };
-      ctx.bus.emit('text.typing', { place });
+      const place: TextPlace = ch.isDMBased() ? (from.owner ? { kind: 'dm' } : { kind: 'dm', userId: from.id }) : { kind: 'channel', channelId: ch.id, name: 'name' in ch ? ch.name : '' };
+      ctx.bus.emit('text.typing', { place, from });
     });
   }
 
   private textService(cfg: DiscordConfig): TextService {
     const client = this.client!;
     const where = async (place: TextPlace): Promise<SendableChannels> => {
-      if (place.kind === 'dm') return client.users.createDM(cfg.ownerUserId);
+      if (place.kind === 'dm') return client.users.createDM(place.userId ?? cfg.ownerUserId);
       const ch = await client.channels.fetch(place.channelId);
       if (!ch?.isSendable()) throw new Error(`cannot send to channel ${place.channelId}`);
       return ch;

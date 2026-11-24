@@ -7,8 +7,13 @@ import { PERMISSIONS, z } from '@arklight/nimbi-kernel';
 export const discordConfigSchema = z.object({
   /** The server (guild) the bot works in. */
   guildId: z.string().default(''),
-  /** The one person the character talks with. Only their voice and messages are received. */
+  /** The owner: the one who may use commands, and whose call she follows. */
   ownerUserId: z.string().default(''),
+  /**
+   * Receives the messages of everyone in the server too, not only the owner's (2026-11-25, the owner: she may
+   * talk with anyone in the server). A DM from someone not in the server is never received.
+   */
+  others: z.boolean().default(true),
   /** Joins calls when asked. false: never joins (trial runs; the old --no-join). */
   voice: z.boolean().default(true),
   /** Receives the owner's direct messages. */
