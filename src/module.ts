@@ -112,7 +112,8 @@ export class DiscordModule implements NimbiModule {
             channelId,
             (conn, rejoin) => {
               conn.subscribe(this.player!);
-              this.receive(conn, cfg.ownerUserId, ctx);
+              this.receive(conn, cfg.ownerUserId, ctx, (samples, at) => ctx.bus.emit('voice.audio', { samples, at }));
+              if (cfg.others) this.receiveOthers(conn, cfg, ctx);
               ctx.bus.emit('voice.joined', { channelId, rejoin });
             },
             ctx.log,
@@ -147,14 +148,14 @@ export class DiscordModule implements NimbiModule {
    * When one packet cannot be decoded, the library closes the whole stream (stream.destroy), and no
    * voice would arrive again (seen when speaking from a phone), so a closed stream is opened again.
    */
-  private receive(conn: VoiceConnection, userId: string, ctx: ModuleContext): void {
+  private receive(conn: VoiceConnection, userId: string, ctx: ModuleContext, emit: (samples: Float32Array, at: number) => void, onClosed?: () => void): void {
     let errors = 0;
     let loggedAt = 0;
-    const { bus, log } = ctx;
+    const { log } = ctx;
     const subscribe = () => {
       const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.Manual } });
       const decoder = new prism.opus.Decoder({ rate: DISCORD_RATE, channels: DISCORD_CHANNELS, frameSize: FRAME_SAMPLES });
-      decoder.on('data', (pcm: Buffer) => bus.emit('voice.audio', { samples: discordPcmToMono16k(pcm), at: performance.now() }));
+      decoder.on('data', (pcm: Buffer) => emit(discordPcmToMono16k(pcm), performance.now()));
       decoder.on('error', () => {}); // drop broken packets
       opus.on('error', (e) => {
         errors++;
@@ -165,11 +166,34 @@ export class DiscordModule implements NimbiModule {
       });
       opus.once('close', () => {
         decoder.end();
-        if (conn.state.status !== VoiceConnectionStatus.Destroyed) setImmediate(subscribe);
+        if (conn.state.status === VoiceConnectionStatus.Destroyed) return;
+        if (onClosed) onClosed();
+        else setImmediate(subscribe);
       });
       opus.pipe(decoder);
     };
     subscribe();
+  }
+
+  /**
+   * Receives everyone else in the call (not bots), each as voice.other with their name, from the first time
+   * they speak. A stream that closes is opened again the next time they speak.
+   */
+  private receiveOthers(conn: VoiceConnection, cfg: DiscordConfig, ctx: ModuleContext): void {
+    const client = this.client!;
+    const subscribed = new Set<string>();
+    conn.receiver.speaking.on('start', (userId) => {
+      if (userId === cfg.ownerUserId || userId === client.user?.id || subscribed.has(userId)) return;
+      const member = client.guilds.cache.get(cfg.guildId)?.members.cache.get(userId);
+      if (member?.user.bot) return;
+      subscribed.add(userId);
+      const nameOf = () => {
+        const m = client.guilds.cache.get(cfg.guildId)?.members.cache.get(userId);
+        return m?.displayName ?? m?.user.username ?? userId;
+      };
+      ctx.log.info(`hearing ${nameOf()} in the call`);
+      this.receive(conn, userId, ctx, (samples, at) => ctx.bus.emit('voice.other', { userId, name: nameOf(), samples, at }), () => subscribed.delete(userId));
+    });
   }
 
   private watchVoiceStates(cfg: DiscordConfig, ctx: ModuleContext): void {
