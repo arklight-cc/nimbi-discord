@@ -21,6 +21,7 @@ import {
   type TextAuthor,
   type TextPlace,
   type TextService,
+  type VoiceCall,
   type VoiceService,
 } from '@arklight/nimbi-kernel';
 import { discordConfigSchema, requireIds, type DiscordConfig } from './config.ts';
@@ -97,6 +98,19 @@ export class DiscordModule implements NimbiModule {
         return self.channel;
       },
       ownerChannel: () => client.guilds.cache.get(cfg.guildId)?.voiceStates.cache.get(cfg.ownerUserId)?.channelId ?? null,
+      calls: () => {
+        const guild = client.guilds.cache.get(cfg.guildId);
+        if (!guild) return [];
+        const by = new Map<string, VoiceCall>();
+        for (const s of guild.voiceStates.cache.values()) {
+          if (!s.channelId || s.id === client.user?.id || s.member?.user.bot) continue;
+          if (!cfg.others && s.id !== cfg.ownerUserId) continue;
+          let c = by.get(s.channelId);
+          if (!c) by.set(s.channelId, (c = { channelId: s.channelId, name: s.channel?.name ?? s.channelId, people: [] }));
+          c.people.push({ id: s.id, name: s.member?.displayName ?? s.member?.user.username ?? s.id, owner: s.id === cfg.ownerUserId });
+        }
+        return [...by.values()];
+      },
       join: async (channelId) => {
         if (!cfg.voice) {
           ctx.log.info('not joining the call (discord.voice is off)');
@@ -276,8 +290,10 @@ export class DiscordModule implements NimbiModule {
     };
     return {
       maxLength: MAX_MESSAGE,
-      send: async (place, text) => {
-        await (await where(place)).send(text.slice(0, MAX_MESSAGE));
+      send: async (place, text, o) => {
+        // a mention in a channel: their name as Discord writes it, before the text
+        const body = o?.mention && place.kind === 'channel' ? `<@${o.mention}> ${text}` : text;
+        await (await where(place)).send(body.slice(0, MAX_MESSAGE));
       },
       typing: async (place) => {
         await (await where(place)).sendTyping();
