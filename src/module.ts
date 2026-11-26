@@ -18,6 +18,7 @@ import {
   type ModuleContext,
   type NimbiModule,
   type Permission,
+  type StatusKind,
   type TextAuthor,
   type TextPlace,
   type TextService,
@@ -41,7 +42,7 @@ const KEEP_MESSAGES = 50;
 export class DiscordModule implements NimbiModule {
   readonly id = 'discord';
   readonly configSection = 'discord';
-  readonly provides = ['voice', 'text'];
+  readonly provides = ['voice', 'text', 'status'];
   readonly needs = [];
 
   private client: Client<true> | null = null;
@@ -72,6 +73,23 @@ export class DiscordModule implements NimbiModule {
 
     ctx.services.provide('voice', this.voiceService(cfg, ctx));
     ctx.services.provide('text', this.textService(cfg));
+    // her status mark (2026-11-26: a moon while she sleeps)
+    let status: StatusKind = 'online';
+    ctx.services.provide('status', {
+      get current() {
+        return status;
+      },
+      set: (s) => {
+        if (s === status) return;
+        status = s;
+        try {
+          client.user.setStatus(s);
+          log.info(`status: ${s}`);
+        } catch (e) {
+          log.warn(`cannot set the status: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      },
+    });
     this.watchVoiceStates(cfg, ctx);
     this.watchMessages(cfg, ctx);
     if (cfg.slash) {
