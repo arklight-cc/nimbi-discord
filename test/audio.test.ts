@@ -34,4 +34,19 @@ describe('the Opus send stream', () => {
     expect(seen.some((f) => f[0] === 7)).toBe(true);
     expect(seen.length).toBeLessThanOrEqual(4); // read-ahead is at most 1 or 2 frames
   });
+  it('says when it has been quiet a while, and keeps the first frame found while paused', () => {
+    let queued = 0;
+    const source = { nextFrame: () => (queued > 0 ? (queued--, Buffer.alloc(DISCORD_FRAME_BYTES, 7)) : null) };
+    const seen: Buffer[] = [];
+    let idle = 0;
+    const s = new OpusOutStream(source, { encode: (pcm) => (seen.push(Buffer.from(pcm)), Buffer.from([seen.length])) }, { idleFrames: 3, onIdle: () => idle++ });
+    for (let i = 0; i < 6 && idle === 0; i++) s.read();
+    expect(idle).toBe(1);
+    expect(s.poll()).toBe(false);
+    queued = 1;
+    expect(s.poll()).toBe(true);
+    expect(queued).toBe(0); // taken from the source and kept
+    while (s.read() && seen.at(-1)!.every((b) => b === 0)) { /* the silence read ahead */ }
+    expect(seen.at(-1)![0]).toBe(7);
+  });
 });

@@ -47,6 +47,8 @@ export class DiscordModule implements NimbiModule {
 
   private client: Client<true> | null = null;
   private player: AudioPlayer | null = null;
+  /** While the player rests: looks for her sound every 20 ms. */
+  private wake: ReturnType<typeof setInterval> | null = null;
   private joined: Joined | null = null;
   private channel: string | null = null;
   private source: FrameSource | null = null;
@@ -60,9 +62,26 @@ export class DiscordModule implements NimbiModule {
     const client = await login(token, { dm: cfg.dm, channels: cfg.channels }, log);
     this.client = client;
 
-    // One stream plays all the time; silence when the source has nothing
+    // One stream for all her sound. After 200 ms of nothing the player pauses (it sends a little silence, then
+    // tells Discord she stopped speaking: the green ring goes off); every 20 ms it looks for sound to go on.
     const encoder = new OpusScript(DISCORD_RATE, DISCORD_CHANNELS, OpusScript.Application.AUDIO);
-    const out = new OpusOutStream({ nextFrame: () => this.source?.nextFrame() ?? null }, { encode: (pcm) => encoder.encode(pcm, FRAME_SAMPLES) });
+    const out: OpusOutStream = new OpusOutStream(
+      { nextFrame: () => this.source?.nextFrame() ?? null },
+      { encode: (pcm) => encoder.encode(pcm, FRAME_SAMPLES) },
+      {
+        idleFrames: 10,
+        onIdle: () => {
+          if (!this.player?.pause(true)) return;
+          this.wake = setInterval(() => {
+            if (!out.poll()) return;
+            if (this.wake) clearInterval(this.wake);
+            this.wake = null;
+            this.player?.unpause();
+          }, 20);
+          this.wake.unref?.();
+        },
+      },
+    );
     const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
     player.on('error', (e) => log.warn(`playback error: ${e.message}`));
     player.on('stateChange', (a, b) => {
@@ -101,6 +120,8 @@ export class DiscordModule implements NimbiModule {
     this.joined?.stop();
     this.joined = null;
     this.channel = null;
+    if (this.wake) clearInterval(this.wake);
+    this.wake = null;
     this.player?.stop(true);
     this.player = null;
     this.messages.clear();
