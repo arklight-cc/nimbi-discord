@@ -40,11 +40,18 @@ export class OpusOutStream extends Readable {
     this.push(this.encoder.encode(frame ?? this.silence));
   }
 
-  /** While paused: true when there is sound again (its first frame is kept for the next read). */
+  /**
+   * While paused: true when there is sound again. Its first frame is kept, and the silence read ahead before the
+   * pause is dropped, so the sound is what the player reads next (20 ms sooner).
+   */
   poll(): boolean {
     if (this.pending) return true;
-    this.pending = this.source.nextFrame();
-    if (this.pending) this.quiet = 0;
-    return !!this.pending;
+    const frame = this.source.nextFrame();
+    if (!frame) return false;
+    this.pending = frame;
+    this.quiet = 0;
+    // reading the waiting silence makes the stream read again at once: the kept frame goes in its place
+    if (this.readableLength > 0) this.read();
+    return true;
   }
 }

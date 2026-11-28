@@ -46,7 +46,8 @@ describe('the Opus send stream', () => {
     queued = 1;
     expect(s.poll()).toBe(true);
     expect(queued).toBe(0); // taken from the source and kept
-    while (s.read() && seen.at(-1)!.every((b) => b === 0)) { /* the silence read ahead */ }
-    expect(seen.at(-1)![0]).toBe(7);
+    // the silence read ahead is gone: the next packet the player reads is the sound
+    const next = s.read() as Buffer;
+    expect(seen[next[0]! - 1]![0]).toBe(7);
   });
 });
