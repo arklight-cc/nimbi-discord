@@ -27,7 +27,7 @@ import {
 } from '@arklight/nimbi-kernel';
 import { discordConfigSchema, requireIds, type DiscordConfig } from './config.ts';
 import { joinAndKeep, login, type Joined } from './connect.ts';
-import { OpusOutStream } from './opusStream.ts';
+import { OpusOutStream, type AsyncFrameSource } from './opusStream.ts';
 import { DISCORD_CHANNELS, DISCORD_RATE, discordPcmToMono16k } from './pcm.ts';
 import { MAX_MESSAGE, slashDefinitions, slashLine, slashReply, stripMention } from './text.ts';
 
@@ -51,7 +51,7 @@ export class DiscordModule implements NimbiModule {
   private wake: ReturnType<typeof setInterval> | null = null;
   private joined: Joined | null = null;
   private channel: string | null = null;
-  private source: FrameSource | null = null;
+  private source: FrameSource | AsyncFrameSource | null = null;
   private readonly messages = new Map<string, Message>();
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -66,17 +66,29 @@ export class DiscordModule implements NimbiModule {
     // tells Discord she stopped speaking: the green ring goes off); every 20 ms it looks for sound to go on.
     const encoder = new OpusScript(DISCORD_RATE, DISCORD_CHANNELS, OpusScript.Application.AUDIO);
     const out: OpusOutStream = new OpusOutStream(
-      { nextFrame: () => this.source?.nextFrame() ?? null },
+      { nextFrame: () => this.source?.nextFrame() ?? null } as AsyncFrameSource,
       { encode: (pcm) => encoder.encode(pcm, FRAME_SAMPLES) },
       {
         idleFrames: 10,
         onIdle: () => {
           if (!this.player?.pause(true)) return;
-          this.wake = setInterval(() => {
-            if (!out.poll()) return;
+          let asking = false;
+          const woke = () => {
             if (this.wake) clearInterval(this.wake);
             this.wake = null;
             this.player?.unpause();
+          };
+          this.wake = setInterval(() => {
+            if (asking) return;
+            const has = out.poll();
+            if (has === true) return woke();
+            if (has === false) return;
+            // a frame from elsewhere: unpaused as soon as it comes with sound
+            asking = true;
+            void has.then((yes) => {
+              asking = false;
+              if (yes && this.wake) woke();
+            });
           }, 20);
           this.wake.unref?.();
         },
@@ -179,7 +191,7 @@ export class DiscordModule implements NimbiModule {
         }
       },
       leave: () => this.leaveCall(ctx, 'asked'),
-      setOutput: (source) => {
+      setOutput: (source: FrameSource | AsyncFrameSource) => {
         this.source = source;
       },
     };
@@ -370,3 +382,6 @@ export class DiscordModule implements NimbiModule {
     ctx.log.info('slash commands registered');
   }
 }
+
+/** The module, for a process of its own (src/kernel.ts). */
+export const makeDiscordModule = (): NimbiModule => new DiscordModule();

@@ -50,4 +50,20 @@ describe('the Opus send stream', () => {
     const next = s.read() as Buffer;
     expect(seen[next[0]! - 1]![0]).toBe(7);
   });
+  it('takes frames from elsewhere the same way (a promise each), as when it runs in a process of its own', async () => {
+    let queued = 0;
+    const source = { nextFrame: () => new Promise<Buffer | null>((r) => setTimeout(() => r(queued > 0 ? (queued--, Buffer.alloc(DISCORD_FRAME_BYTES, 7)) : null), 1)) };
+    const seen: Buffer[] = [];
+    let idle = 0;
+    const s = new OpusOutStream(source, { encode: (pcm) => (seen.push(Buffer.from(pcm)), Buffer.from([seen.length])) }, { idleFrames: 3, onIdle: () => idle++ });
+    const next = () => new Promise<Buffer>((r) => { const b = s.read() as Buffer | null; if (b) return r(b); s.once('readable', () => r(s.read() as Buffer)); });
+    for (let i = 0; i < 6 && idle === 0; i++) await next();
+    expect(idle).toBe(1);
+    expect(await s.poll()).toBe(false);
+    queued = 1;
+    expect(await s.poll()).toBe(true);
+    expect(queued).toBe(0);
+    const b = await next();
+    expect(seen[b[0]! - 1]![0]).toBe(7);
+  });
 });

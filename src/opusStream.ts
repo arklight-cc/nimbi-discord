@@ -2,6 +2,11 @@ import { Readable } from 'node:stream';
 import type { FrameSource } from '@arklight/nimbi-kernel';
 import { DISCORD_FRAME_BYTES } from './pcm.ts';
 
+/** A source whose frames come from elsewhere (the core, when this runs in a process of its own). */
+export interface AsyncFrameSource {
+  nextFrame(): Promise<Buffer | null>;
+}
+
 export interface FrameEncoder {
   encode(pcmFrame: Buffer): Buffer;
 }
@@ -24,7 +29,7 @@ export class OpusOutStream extends Readable {
   private pending: Buffer | null = null;
 
   constructor(
-    readonly source: FrameSource,
+    readonly source: FrameSource | AsyncFrameSource,
     private readonly encoder: FrameEncoder,
     private readonly idle?: { idleFrames: number; onIdle: () => void },
   ) {
@@ -33,8 +38,15 @@ export class OpusOutStream extends Readable {
 
   override _read(): void {
     this.framesPulled++;
-    const frame = this.pending ?? this.source.nextFrame();
+    const kept = this.pending;
     this.pending = null;
+    const frame = kept ?? this.source.nextFrame();
+    // from elsewhere: pushed when it comes (the player reads a frame or two ahead, so it is in time)
+    if (frame instanceof Promise) void frame.then((f) => this.give(f), () => this.give(null));
+    else this.give(frame);
+  }
+
+  private give(frame: Buffer | null) {
     if (frame) this.quiet = 0;
     else if (++this.quiet === this.idle?.idleFrames) this.idle.onIdle();
     this.push(this.encoder.encode(frame ?? this.silence));
@@ -44,9 +56,13 @@ export class OpusOutStream extends Readable {
    * While paused: true when there is sound again. Its first frame is kept, and the silence read ahead before the
    * pause is dropped, so the sound is what the player reads next (20 ms sooner).
    */
-  poll(): boolean {
+  poll(): boolean | Promise<boolean> {
     if (this.pending) return true;
     const frame = this.source.nextFrame();
+    return frame instanceof Promise ? frame.then((f) => this.keep(f), () => false) : this.keep(frame);
+  }
+
+  private keep(frame: Buffer | null): boolean {
     if (!frame) return false;
     this.pending = frame;
     this.quiet = 0;

@@ -7,7 +7,7 @@ export * from './opusStream.ts';
 export * from './pcm.ts';
 export * from './text.ts';
 
-/** The modules this package offers to `nimbi run` (the kernel's [kernel] packages). */
+/** The module in the core's own process (the package's main entry, src/kernel.ts, runs it in a process of its own). */
 export const nimbiModules: ModuleCatalog = {
-  'discord': () => new DiscordModule(),
+  'discord.inprocess': () => new DiscordModule(),
 };
