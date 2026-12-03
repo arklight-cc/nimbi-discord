@@ -71,7 +71,9 @@ export class DiscordModule implements NimbiModule {
       {
         idleFrames: 10,
         onIdle: () => {
-          if (out.sounded > 0) log.info(`sent her voice: ${out.sounded} frames (${out.sounded * 20} ms), the player ${this.player?.state.status ?? 'missing'}`);
+          // took: from her first frame to the last (the 10 quiet ones read after it taken away); more than the
+          // voice's own length means frames came late and she fell behind
+          if (out.sounded > 0) log.info(`sent her voice: ${out.sounded * 20} ms of it in ${Math.round(performance.now() - out.soundFrom - 10 * 20)} ms`);
           out.sounded = 0;
           if (!this.player?.pause(true)) return;
           let asking = false;
