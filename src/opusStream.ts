@@ -46,9 +46,14 @@ export class OpusOutStream extends Readable {
     else this.give(frame);
   }
 
+  /** Frames with her sound sent since the last rest (for the log). */
+  sounded = 0;
+
   private give(frame: Buffer | null) {
-    if (frame) this.quiet = 0;
-    else if (++this.quiet === this.idle?.idleFrames) this.idle.onIdle();
+    if (frame) {
+      this.quiet = 0;
+      this.sounded++;
+    } else if (++this.quiet === this.idle?.idleFrames) this.idle.onIdle();
     this.push(this.encoder.encode(frame ?? this.silence));
   }
 
@@ -66,6 +71,7 @@ export class OpusOutStream extends Readable {
     if (!frame) return false;
     this.pending = frame;
     this.quiet = 0;
+    this.sounded++;
     // reading the waiting silence makes the stream read again at once: the kept frame goes in its place
     if (this.readableLength > 0) this.read();
     return true;

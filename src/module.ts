@@ -71,6 +71,8 @@ export class DiscordModule implements NimbiModule {
       {
         idleFrames: 10,
         onIdle: () => {
+          if (out.sounded > 0) log.info(`sent her voice: ${out.sounded} frames (${out.sounded * 20} ms), the player ${this.player?.state.status ?? 'missing'}`);
+          out.sounded = 0;
           if (!this.player?.pause(true)) return;
           let asking = false;
           const woke = () => {
@@ -94,10 +96,18 @@ export class DiscordModule implements NimbiModule {
         },
       },
     );
-    const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+    // maxMissedFrames: the library stops the player for good after 5 reads in a row with no packet ready (100 ms).
+    // In a process of its own her frames come from the core and can be late while the core is busy (at start), which
+    // stopped her voice for the whole run (2026-12-03): a late frame is only a skipped tick, never the end.
+    const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Number.POSITIVE_INFINITY } });
     player.on('error', (e) => log.warn(`playback error: ${e.message}`));
     player.on('stateChange', (a, b) => {
       if (a.status !== b.status && b.status !== AudioPlayerStatus.Buffering) log.debug(`playback: ${a.status} -> ${b.status}`);
+      // the stream ended or failed: nothing she says would be heard again
+      if (b.status === AudioPlayerStatus.Idle) {
+        // never expected while she runs (stop() lets go of the player first)
+        if (this.player === player) log.warn(`playback stopped (${a.status} -> idle): her voice is not sent any more`);
+      }
     });
     player.play(createAudioResource(out, { inputType: StreamType.Opus }));
     this.player = player;
@@ -134,8 +144,9 @@ export class DiscordModule implements NimbiModule {
     this.channel = null;
     if (this.wake) clearInterval(this.wake);
     this.wake = null;
-    this.player?.stop(true);
+    const player = this.player;
     this.player = null;
+    player?.stop(true);
     this.messages.clear();
     await this.client?.destroy();
     this.client = null;
@@ -216,12 +227,28 @@ export class DiscordModule implements NimbiModule {
   private receive(conn: VoiceConnection, userId: string, ctx: ModuleContext, emit: (samples: Float32Array, at: number) => void, onClosed?: () => void): void {
     let errors = 0;
     let loggedAt = 0;
+    let packets = 0;
+    let frames = 0;
+    let broken = 0;
+    let reportedAt = 0;
+    const who = onClosed ? 'someone' : 'the owner'; // others pass onClosed
     const { log } = ctx;
     const subscribe = () => {
       const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.Manual } });
       const decoder = new prism.opus.Decoder({ rate: DISCORD_RATE, channels: DISCORD_CHANNELS, frameSize: FRAME_SAMPLES });
-      decoder.on('data', (pcm: Buffer) => emit(discordPcmToMono16k(pcm), performance.now()));
-      decoder.on('error', () => {}); // drop broken packets
+      decoder.on('data', (pcm: Buffer) => {
+        frames++;
+        emit(discordPcmToMono16k(pcm), performance.now());
+      });
+      decoder.on('error', () => void broken++); // drop broken packets
+      opus.on('data', () => {
+        packets++;
+        // what arrives, once when it starts and then at most once a minute: packets in, frames decoded
+        if (packets === 1 || performance.now() - reportedAt >= 60_000) {
+          reportedAt = performance.now();
+          log.info(`receiving ${who}: ${packets} packets, ${frames} frames decoded${broken ? `, ${broken} broken` : ''}`);
+        }
+      });
       opus.on('error', (e) => {
         errors++;
         // at most one line every 5 s when it keeps failing
