@@ -43,7 +43,6 @@ export class DiscordModule implements NimbiModule {
   readonly id = 'discord';
   readonly configSection = 'discord';
   readonly provides = ['voice', 'text', 'status'];
-  readonly needs = [];
 
   private client: Client<true> | null = null;
   private player: AudioPlayer | null = null;

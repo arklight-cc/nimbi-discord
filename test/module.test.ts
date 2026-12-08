@@ -48,14 +48,16 @@ describe('the discord module', () => {
     else process.env.DISCORD_TOKEN = saved;
   });
 
-  it('refuses to start without the token and ids, and says what is missing', async () => {
+  it('without the token and ids it is off (the rest of the core runs), and says what is missing', async () => {
     delete process.env.DISCORD_TOKEN;
     const k = new Kernel({ config: { discord: { guildId: '1' } }, dataRoot: mkdtempSync(join(tmpdir(), 'discord-')) });
     k.add(new DiscordModule());
-    const err = await k.start().catch((e: Error) => e);
-    expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toContain('DISCORD_TOKEN in .env');
-    expect((err as Error).message).toContain('discord.ownerUserId');
-    expect((err as Error).message).not.toContain('discord.guildId');
+    await k.start();
+    const s = k.status()[0]!;
+    expect(s.state).toBe('failed');
+    expect(s.why).toContain('DISCORD_TOKEN in .env');
+    expect(s.why).toContain('discord.ownerUserId');
+    expect(s.why).not.toContain('discord.guildId');
+    await k.stop();
   });
 });
