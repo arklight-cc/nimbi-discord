@@ -77,6 +77,14 @@ export async function joinAndKeep(
       if (a.status !== b.status) log.debug(`connection: ${a.status} -> ${b.status}`);
     });
     connection.on('error', (e) => log.warn(`connection error: ${e.message}`));
+    // the voice library's own notes, the last few kept to say where a join got stuck (keys and session ids hidden)
+    const trail: string[] = [];
+    connection.on('debug', (m) => {
+      const line = m.replace(/"(token|session_id|secret_key)"\s*:\s*("[^"]*"|\[[^\]]*\])/g, '"$1":"…"').slice(0, 300);
+      trail.push(line);
+      if (trail.length > 6) trail.shift();
+      log.debug(`voice: ${line}`);
+    });
 
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
       if (stopped) return;
@@ -95,7 +103,14 @@ export async function joinAndKeep(
       }
     });
 
-    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+    try {
+      await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+    } catch (e) {
+      const at = connection.state.status;
+      if (at !== VoiceConnectionStatus.Destroyed) connection.destroy();
+      const why = e instanceof Error ? e.message : String(e);
+      throw new Error(`${why} (stuck at ${at}${trail.length ? `; last: ${trail.slice(-3).join(' | ')}` : ''})`);
+    }
     attempt = 0;
     onReady(connection, !first);
     first = false;
